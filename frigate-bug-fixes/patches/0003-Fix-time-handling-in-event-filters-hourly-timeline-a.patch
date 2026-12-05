@@ -1,0 +1,617 @@
+From f54440f9c963aa52a1a79471b393d74396271820 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 05:08:52 +0000
+Subject: [PATCH 3/4] Fix time handling in event filters, hourly timeline and
+ preview exports
+
+- The time of day filter on /events and /events/search used today's UTC
+  offset for every event, shifting events from the other side of a DST
+  change by an hour. Each event now uses the offset of its DST period.
+- /timeline/hourly floored in UTC and then added the minute offset, which
+  put half of the items in the wrong hour for zones like UTC+5:30.
+- is_current_hour had no lower bound, so any past time was the current
+  hour. The preview export check for missing previews never ran, and the
+  current hour's cached frames were placed before older preview files.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01M7DQX7AMcYoQzGNHaSax8k
+---
+ frigate/api/app.py                       |  15 +--
+ frigate/api/event.py                     | 112 +++++++++++++----------
+ frigate/api/export.py                    |   6 +-
+ frigate/record/export.py                 |  56 ++++++------
+ frigate/test/http_api/test_http_event.py |  29 ++++++
+ frigate/test/test_export.py              |  46 +++++++++-
+ frigate/test/test_export_progress.py     |  54 +++++++++++
+ frigate/test/test_time_hours.py          |  52 +++++++++++
+ frigate/util/time.py                     |  29 ++++--
+ 9 files changed, 302 insertions(+), 97 deletions(-)
+ create mode 100644 frigate/test/test_time_hours.py
+
+diff --git a/frigate/api/app.py b/frigate/api/app.py
+index f831d5d..23a4002 100644
+--- a/frigate/api/app.py
++++ b/frigate/api/app.py
+@@ -7,7 +7,6 @@ import os
+ import platform
+ import traceback
+ import urllib
+-from datetime import datetime, timedelta
+ from functools import reduce
+ from io import StringIO
+ from typing import Any
+@@ -90,7 +89,7 @@ from frigate.util.services import (
+     restart_frigate,
+     vainfo_hwaccel,
+ )
+-from frigate.util.time import get_tz_modifiers
++from frigate.util.time import get_local_hour_start, get_tz_modifiers
+ from frigate.version import VERSION
+ 
+ logger = logging.getLogger(__name__)
+@@ -1837,8 +1836,7 @@ def hourly_timeline(
+     limit = params.limit
+     tz_name = params.timezone
+ 
+-    _, minute_modifier, _ = get_tz_modifiers(tz_name)
+-    minute_offset = int(minute_modifier.split(" ")[0])
++    _, _, seconds_offset = get_tz_modifiers(tz_name)
+ 
+     clauses = []
+ 
+@@ -1891,14 +1889,7 @@ def hourly_timeline(
+ 
+         count += 1
+ 
+-        hour = (
+-            datetime.fromtimestamp(t["timestamp"]).replace(
+-                minute=0, second=0, microsecond=0
+-            )
+-            + timedelta(
+-                minutes=minute_offset,
+-            )
+-        ).timestamp()
++        hour = get_local_hour_start(t["timestamp"], seconds_offset)
+         if hour not in hours:
+             hours[hour] = [t]
+         else:
+diff --git a/frigate/api/event.py b/frigate/api/event.py
+index 135ac80..01163f2 100644
+--- a/frigate/api/event.py
++++ b/frigate/api/event.py
+@@ -16,7 +16,7 @@ import numpy as np
+ from fastapi import APIRouter, Request
+ from fastapi.params import Depends
+ from fastapi.responses import JSONResponse
+-from peewee import JOIN, DoesNotExist, fn, operator
++from peewee import JOIN, Case, DoesNotExist, fn, operator
+ from playhouse.shortcuts import model_to_dict
+ 
+ from frigate.api.auth import (
+@@ -63,7 +63,7 @@ from frigate.plus import PlusRateLimitError
+ from frigate.track.object_processing import TrackedObject
+ from frigate.util.file import get_event_thumbnail_bytes, load_event_snapshot_image
+ from frigate.util.path import get_trigger_thumbnail_path, safe_join
+-from frigate.util.time import get_dst_transitions, get_tz_modifiers
++from frigate.util.time import get_dst_transitions
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -73,6 +73,63 @@ router = APIRouter(tags=[Tags.events])
+ PLUS_PENDING_ID_KEY = "plus_pending_id"
+ 
+ 
++def _build_time_of_day_clauses(
++    time_range: str,
++    tz_name: str | None,
++    after: float | None = None,
++    before: float | None = None,
++) -> list:
++    """Filter events by their local start time of day, such as 20:00 to 06:00.
++
++    Each event uses the UTC offset in effect when it started, so events from
++    the other side of a DST change are not shifted by an hour.
++    """
++    time_after, time_before = time_range.split(",")
++
++    min_time, max_time = Event.select(
++        fn.MIN(Event.start_time), fn.MAX(Event.start_time)
++    ).scalar(as_tuple=True)
++
++    if min_time is None or max_time is None:
++        # no events to match, any offset will do
++        min_time = max_time = datetime.datetime.now().timestamp()
++
++    # only the periods the filtered events can fall in
++    if after:
++        min_time = max(min_time, after)
++    if before:
++        max_time = min(max_time, before)
++
++    periods = get_dst_transitions(tz_name or "UTC", min_time, max_time)
++
++    if len(periods) == 1:
++        offset = periods[0][2]
++    else:
++        offset = Case(
++            None,
++            [
++                (Event.start_time < end, period_offset)
++                for _, end, period_offset in periods[:-1]
++            ],
++            periods[-1][2],
++        )
++
++    start_hour_fun = fn.strftime("%H:%M", Event.start_time + offset, "unixepoch")
++
++    # cases where user wants events overnight, ex: from 20:00 to 06:00
++    # should use or operator
++    if time_after > time_before:
++        return [
++            reduce(
++                operator.or_,
++                [(start_hour_fun >= time_after), (start_hour_fun < time_before)],
++            )
++        ]
++
++    # all other cases should be and operator
++    return [start_hour_fun >= time_after, start_hour_fun < time_before]
++
++
+ def _build_attribute_filter_clause(attributes: str):
+     filtered_attributes = [
+         attr.strip() for attr in attributes.split(",") if attr.strip()
+@@ -272,32 +329,10 @@ def events(
+ 
+     if time_range != DEFAULT_TIME_RANGE:
+         # get timezone arg to ensure browser times are used
+-        tz_name = params.timezone
+-        hour_modifier, minute_modifier, _ = get_tz_modifiers(tz_name)
+-
+-        times = time_range.split(",")
+-        time_after = times[0]
+-        time_before = times[1]
+-
+-        start_hour_fun = fn.strftime(
+-            "%H:%M",
+-            fn.datetime(Event.start_time, "unixepoch", hour_modifier, minute_modifier),
++        clauses.extend(
++            _build_time_of_day_clauses(time_range, params.timezone, after, before)
+         )
+ 
+-        # cases where user wants events overnight, ex: from 20:00 to 06:00
+-        # should use or operator
+-        if time_after > time_before:
+-            clauses.append(
+-                reduce(
+-                    operator.or_,
+-                    [(start_hour_fun >= time_after), (start_hour_fun < time_before)],
+-                )
+-            )
+-        # all other cases should be and operator
+-        else:
+-            clauses.append(start_hour_fun >= time_after)
+-            clauses.append(start_hour_fun < time_before)
+-
+     if has_clip is not None:
+         clauses.append(Event.has_clip == has_clip)
+ 
+@@ -722,31 +757,10 @@ def events_search(
+             event_filters.append(Event.data["average_estimated_speed"] <= max_speed)
+ 
+     if time_range != DEFAULT_TIME_RANGE:
+-        tz_name = params.timezone
+-        hour_modifier, minute_modifier, _ = get_tz_modifiers(tz_name)
+-
+-        times = time_range.split(",")
+-        time_after, time_before = times
+-
+-        start_hour_fun = fn.strftime(
+-            "%H:%M",
+-            fn.datetime(Event.start_time, "unixepoch", hour_modifier, minute_modifier),
++        event_filters.extend(
++            _build_time_of_day_clauses(time_range, params.timezone, after, before)
+         )
+ 
+-        # cases where user wants events overnight, ex: from 20:00 to 06:00
+-        # should use or operator
+-        if time_after > time_before:
+-            event_filters.append(
+-                reduce(
+-                    operator.or_,
+-                    [(start_hour_fun >= time_after), (start_hour_fun < time_before)],
+-                )
+-            )
+-        # all other cases should be and operator
+-        else:
+-            event_filters.append(start_hour_fun >= time_after)
+-            event_filters.append(start_hour_fun < time_before)
+-
+     # Perform semantic search
+     search_results = {}
+     if search_type == "similarity":
+diff --git a/frigate/api/export.py b/frigate/api/export.py
+index 4d1017f..f82edbf 100644
+--- a/frigate/api/export.py
++++ b/frigate/api/export.py
+@@ -82,7 +82,7 @@ from frigate.record.export import (
+ )
+ from frigate.util.path import sanitize_contained_path
+ from frigate.util.recording_coverage import recording_overlap
+-from frigate.util.time import get_normalized_tz_name, is_current_hour
++from frigate.util.time import get_current_hour_start, get_normalized_tz_name
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -203,7 +203,9 @@ def _validate_export_source(
+         .count()
+     )
+ 
+-    if not is_current_hour(start_time) and previews_count <= 0:
++    # a range reaching into the current hour can use the cached preview
++    # frames, since that hour has no preview file yet
++    if end_time < get_current_hour_start() and previews_count <= 0:
+         return "No previews found for time range"
+ 
+     return None
+diff --git a/frigate/record/export.py b/frigate/record/export.py
+index 7617181..9b34ea6 100644
+--- a/frigate/record/export.py
++++ b/frigate/record/export.py
+@@ -50,7 +50,7 @@ from frigate.util.recording_coverage import (
+     stream_media_summary,
+ )
+ from frigate.util.services import get_video_properties
+-from frigate.util.time import get_normalized_tz_name, is_current_hour
++from frigate.util.time import get_current_hour_start, get_normalized_tz_name
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -1337,31 +1337,6 @@ class RecordingExporter(threading.Thread):
+         playlist_lines = []
+         codec = "-c copy"
+ 
+-        if is_current_hour(self.start_time):
+-            # get list of current preview frames
+-            preview_dir = os.path.join(CACHE_DIR, "preview_frames")
+-            file_start = f"preview_{self.camera}-"
+-            start_file = f"{file_start}{self.start_time}.{PREVIEW_FRAME_TYPE}"
+-            end_file = f"{file_start}{self.end_time}.{PREVIEW_FRAME_TYPE}"
+-
+-            for file in sorted(os.listdir(preview_dir)):
+-                if not is_camera_preview_frame(file, self.camera):
+-                    continue
+-
+-                if file < start_file:
+-                    continue
+-
+-                if file > end_file:
+-                    break
+-
+-                playlist_lines.append(f"file '{os.path.join(preview_dir, file)}'")
+-                playlist_lines.append("duration 0.12")
+-
+-            if playlist_lines:
+-                last_file = playlist_lines[-2]
+-                playlist_lines.append(last_file)
+-                codec = "-c:v libx264"
+-
+         # get full set of previews
+         export_previews = (
+             Previews.select(
+@@ -1396,6 +1371,35 @@ class RecordingExporter(threading.Thread):
+                     f"outpoint {int(self.end_time - preview.start_time)}"
+                 )
+ 
++        # the current hour has no preview file yet, only cached frames. they
++        # are the newest part of the range, so they go after the previews
++        if self.end_time >= get_current_hour_start():
++            # get list of current preview frames
++            preview_dir = os.path.join(CACHE_DIR, "preview_frames")
++            file_start = f"preview_{self.camera}-"
++            start_file = f"{file_start}{self.start_time}.{PREVIEW_FRAME_TYPE}"
++            end_file = f"{file_start}{self.end_time}.{PREVIEW_FRAME_TYPE}"
++            frame_lines = []
++
++            for file in sorted(os.listdir(preview_dir)):
++                if not is_camera_preview_frame(file, self.camera):
++                    continue
++
++                if file < start_file:
++                    continue
++
++                if file > end_file:
++                    break
++
++                frame_lines.append(f"file '{os.path.join(preview_dir, file)}'")
++                frame_lines.append("duration 0.12")
++
++            if frame_lines:
++                last_file = frame_lines[-2]
++                frame_lines.append(last_file)
++                playlist_lines.extend(frame_lines)
++                codec = "-c:v libx264"
++
+         ffmpeg_input = (
+             "-y -protocol_whitelist pipe,file,tcp -f concat -safe 0 -i /dev/stdin"
+         )
+diff --git a/frigate/test/http_api/test_http_event.py b/frigate/test/http_api/test_http_event.py
+index a886815..0681e70 100644
+--- a/frigate/test/http_api/test_http_event.py
++++ b/frigate/test/http_api/test_http_event.py
+@@ -408,6 +408,35 @@ class TestHttpApp(BaseTestHttp):
+             ).json()
+             assert len(events) == 2
+ 
++    def test_event_time_filtering_across_dst(self):
++        winter_id = "123456.winter"
++        summer_id = "654321.summer"
++        winter = 1768527000  # 01/15/2026 8:30 pm EST (UTC-5)
++        summer = 1784161800  # 07/15/2026 8:30 pm EDT (UTC-4)
++
++        with AuthTestClient(self.app) as client:
++            super().insert_mock_event(winter_id, winter)
++            super().insert_mock_event(summer_id, summer)
++
++            # both started at 8:30 pm local time, whatever today's offset is
++            events = client.get(
++                "/events",
++                params={
++                    "time_range": "20:00,21:00",
++                    "timezone": "America/New_York",
++                },
++            ).json()
++            assert sorted(e["id"] for e in events) == [winter_id, summer_id]
++
++            events = client.get(
++                "/events",
++                params={
++                    "time_range": "19:00,20:00",
++                    "timezone": "America/New_York",
++                },
++            ).json()
++            assert events == []
++
+     def test_set_delete_sub_label(self):
+         mock_event_updater = Mock(spec=EventMetadataPublisher)
+         app = super().create_app(event_metadata_publisher=mock_event_updater)
+diff --git a/frigate/test/test_export.py b/frigate/test/test_export.py
+index 399438f..83143a0 100644
+--- a/frigate/test/test_export.py
++++ b/frigate/test/test_export.py
+@@ -4,9 +4,15 @@ import unittest
+ from pathlib import Path
+ from unittest.mock import MagicMock, patch
+ 
+-from frigate.api.export import _archive_entry, _unique_archive_name
++from peewee import SqliteDatabase
++
++from frigate.api.export import (
++    _archive_entry,
++    _unique_archive_name,
++    _validate_export_source,
++)
+ from frigate.const import MAX_PLAYLIST_SECONDS
+-from frigate.models import Export
++from frigate.models import Export, Previews, Recordings
+ from frigate.record.export import (
+     EXPORT_TRACK_TIMESCALE,
+     ExportStreamEnum,
+@@ -16,6 +22,7 @@ from frigate.record.export import (
+     export_video_path,
+     validate_ffmpeg_args,
+ )
++from frigate.util.time import get_current_hour_start
+ 
+ 
+ class TestValidateFfmpegArgs(unittest.TestCase):
+@@ -801,3 +808,38 @@ class TestStagedExportCommand(unittest.TestCase):
+         )
+ 
+         self.assertEqual(exporter._expected_output_duration_seconds(), 50.0)
++
++
++class TestValidatePreviewExportSource(unittest.TestCase):
++    def setUp(self):
++        self.db = SqliteDatabase(":memory:")
++        self.db.bind([Previews, Recordings])
++        self.db.create_tables([Previews, Recordings])
++
++    def tearDown(self):
++        self.db.close()
++
++    def test_past_range_without_previews_is_rejected(self):
++        hour_start = get_current_hour_start()
++
++        self.assertEqual(
++            _validate_export_source(
++                "front",
++                hour_start - 7200,
++                hour_start - 3600,
++                PlaybackSourceEnum.preview,
++            ),
++            "No previews found for time range",
++        )
++
++    def test_range_into_current_hour_can_use_cached_frames(self):
++        hour_start = get_current_hour_start()
++
++        self.assertIsNone(
++            _validate_export_source(
++                "front",
++                hour_start - 600,
++                hour_start + 60,
++                PlaybackSourceEnum.preview,
++            )
++        )
+diff --git a/frigate/test/test_export_progress.py b/frigate/test/test_export_progress.py
+index c3903df..150104f 100644
+--- a/frigate/test/test_export_progress.py
++++ b/frigate/test/test_export_progress.py
+@@ -614,3 +614,57 @@ class TestPreviewExportCommandCameraMatch(unittest.TestCase):
+ 
+ if __name__ == "__main__":
+     unittest.main()
++
++
++class TestPreviewExportPlaylistOrder(unittest.TestCase):
++    """A preview export that runs into the current hour combines the
++    previous hours' preview files with the current hour's cached frames.
++    The playlist must keep them in time order."""
++
++    def setUp(self) -> None:
++        self.tmp_root = tempfile.mkdtemp(prefix="frigate_preview_order_")
++        self.preview_dir = os.path.join(self.tmp_root, "cache", "preview_frames")
++        os.makedirs(self.preview_dir, exist_ok=True)
++
++        self.db = SqliteDatabase(":memory:")
++        self.db.bind([Previews])
++        self.db.create_tables([Previews])
++
++    def tearDown(self) -> None:
++        self.db.close()
++        shutil.rmtree(self.tmp_root, ignore_errors=True)
++
++    def test_cached_frames_follow_older_previews(self) -> None:
++        hour_start = (
++            datetime.datetime.now(datetime.UTC)
++            .replace(minute=0, second=0, microsecond=0)
++            .timestamp()
++        )
++        preview_path = os.path.join(self.tmp_root, "previous_hour.mp4")
++        Previews.insert(
++            id="previous_hour",
++            camera="front",
++            path=preview_path,
++            start_time=hour_start - 3600,
++            end_time=hour_start,
++            duration=3600,
++        ).execute()
++
++        frame_path = os.path.join(
++            self.preview_dir, f"preview_front-{hour_start + 1.5}.webp"
++        )
++        with open(frame_path, "wb") as f:
++            f.write(b"fake-webp-bytes")
++
++        exporter = _make_exporter()
++        exporter.start_time = hour_start - 600
++        exporter.end_time = hour_start + 60
++
++        with patch(
++            "frigate.record.export.CACHE_DIR", os.path.join(self.tmp_root, "cache")
++        ):
++            _, playlist = exporter.get_preview_export_command("/tmp/out.mp4")
++
++        files = [line for line in playlist if line.startswith("file ")]
++        self.assertEqual(files[0], f"file '{preview_path}'")
++        self.assertEqual(files[1], f"file '{frame_path}'")
+diff --git a/frigate/test/test_time_hours.py b/frigate/test/test_time_hours.py
+new file mode 100644
+index 0000000..d974ab2
+--- /dev/null
++++ b/frigate/test/test_time_hours.py
+@@ -0,0 +1,52 @@
++"""Tests for the hour helpers in frigate.util.time."""
++
++import unittest
++from datetime import UTC, datetime, timedelta, timezone
++
++from frigate.util.time import get_local_hour_start
++
++IST = timezone(timedelta(hours=5, minutes=30))
++
++
++class TestLocalHourStart(unittest.TestCase):
++    def test_half_hour_offset(self):
++        # 10:10 UTC is 15:40 IST, which is in the 15:00 IST hour
++        timestamp = datetime(2026, 12, 5, 10, 10, tzinfo=UTC).timestamp()
++        start = get_local_hour_start(timestamp, 5.5 * 3600)
++
++        self.assertEqual(start, datetime(2026, 12, 5, 15, 0, tzinfo=IST).timestamp())
++        self.assertLessEqual(start, timestamp)
++
++    def test_negative_half_hour_offset(self):
++        # 10:10 UTC is 06:40 in UTC-3:30, which is in the 06:00 hour
++        offset = timezone(timedelta(hours=-3, minutes=-30))
++        timestamp = datetime(2026, 12, 5, 10, 10, tzinfo=UTC).timestamp()
++
++        self.assertEqual(
++            get_local_hour_start(timestamp, -3.5 * 3600),
++            datetime(2026, 12, 5, 6, 0, tzinfo=offset).timestamp(),
++        )
++
++    def test_whole_hour_offset_matches_utc_hour(self):
++        timestamp = datetime(2026, 12, 5, 10, 59, 59, tzinfo=UTC).timestamp()
++
++        self.assertEqual(
++            get_local_hour_start(timestamp, -5 * 3600),
++            datetime(2026, 12, 5, 10, 0, tzinfo=UTC).timestamp(),
++        )
++
++
++if __name__ == "__main__":
++    unittest.main()
++
++
++class TestIsCurrentHour(unittest.TestCase):
++    def test_past_hours_are_not_current(self):
++        from frigate.util.time import get_current_hour_start, is_current_hour
++
++        start = get_current_hour_start()
++        self.assertTrue(is_current_hour(start))
++        self.assertTrue(is_current_hour(start + 3599))
++        self.assertFalse(is_current_hour(start - 1))
++        self.assertFalse(is_current_hour(start - 86400))
++        self.assertFalse(is_current_hour(start + 3600))
+diff --git a/frigate/util/time.py b/frigate/util/time.py
+index 49524f8..df7d1bd 100644
+--- a/frigate/util/time.py
++++ b/frigate/util/time.py
+@@ -37,6 +37,17 @@ def get_tz_modifiers(tz_name: str) -> tuple[str, str, float]:
+     return hour_modifier, minute_modifier, seconds_offset
+ 
+ 
++def get_local_hour_start(timestamp: float, seconds_offset: float) -> float:
++    """Start of the local hour holding timestamp, for a zone seconds_offset from UTC.
++
++    Flooring in UTC and then adding the offset only works for whole hour
++    offsets. In a zone like UTC+5:30 that puts the first 30 minutes of every
++    UTC hour into the following local hour.
++    """
++    local = timestamp + seconds_offset
++    return float(local - local % 3600 - seconds_offset)
++
++
+ def get_tomorrow_at_time(hour: int) -> datetime.datetime:
+     """Returns the datetime of the following day at 2am."""
+     try:
+@@ -50,13 +61,19 @@ def get_tomorrow_at_time(hour: int) -> datetime.datetime:
+     return tomorrow.replace(hour=hour, minute=0, second=0).astimezone(datetime.UTC)
+ 
+ 
+-def is_current_hour(timestamp: int) -> bool:
++def get_current_hour_start() -> float:
++    """Returns the timestamp the current UTC hour started at."""
++    return (
++        datetime.datetime.now(datetime.UTC)
++        .replace(minute=0, second=0, microsecond=0)
++        .timestamp()
++    )
++
++
++def is_current_hour(timestamp: float) -> bool:
+     """Returns if timestamp is in the current UTC hour."""
+-    start_of_next_hour = (
+-        datetime.datetime.now(datetime.UTC).replace(minute=0, second=0, microsecond=0)
+-        + datetime.timedelta(hours=1)
+-    ).timestamp()
+-    return timestamp < start_of_next_hour
++    start = get_current_hour_start()
++    return start <= timestamp < start + 3600
+ 
+ 
+ def _utc_offset(tz: datetime.tzinfo, timestamp: float) -> float:
+-- 
+2.43.0
+

@@ -1,0 +1,126 @@
+From 77cd6095f15615d911f8a94f9d1361b498661310 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 05:08:52 +0000
+Subject: [PATCH 4/4] Validate MJPEG feed params and fix latent hailo and
+ deep_merge bugs
+
+- fps=0 divided by zero in the MJPEG stream, and negative fps or a zero
+  height also broke it. Both must now be at least 1.
+- The hailo output_type loop overwrote the dict it iterated.
+- deep_merge dropped merge_lists when it recursed into nested dicts.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01M7DQX7AMcYoQzGNHaSax8k
+---
+ frigate/api/defs/query/media_query_parameters.py |  8 +++++---
+ frigate/detectors/plugins/hailo.py               |  4 ++--
+ frigate/test/http_api/test_http_media.py         |  7 +++++++
+ frigate/test/test_builtin.py                     | 13 ++++++++++++-
+ frigate/util/builtin.py                          |  2 +-
+ 5 files changed, 27 insertions(+), 7 deletions(-)
+
+diff --git a/frigate/api/defs/query/media_query_parameters.py b/frigate/api/defs/query/media_query_parameters.py
+index f115685..c4fa636 100644
+--- a/frigate/api/defs/query/media_query_parameters.py
++++ b/frigate/api/defs/query/media_query_parameters.py
+@@ -1,6 +1,6 @@
+ from enum import Enum
+ 
+-from pydantic import BaseModel
++from pydantic import BaseModel, Field
+ 
+ 
+ class Extension(str, Enum):
+@@ -38,8 +38,10 @@ class MediaEventsSnapshotQueryParams(BaseModel):
+ 
+ 
+ class MediaMjpegFeedQueryParams(BaseModel):
+-    fps: int = 3
+-    height: int = 360
++    # the stream sleeps 1 / fps between frames and resizes to height, so
++    # zero or negative values break it
++    fps: int = Field(default=3, ge=1)
++    height: int = Field(default=360, ge=1)
+     bbox: int | None = None
+     timestamp: int | None = None
+     zones: int | None = None
+diff --git a/frigate/detectors/plugins/hailo.py b/frigate/detectors/plugins/hailo.py
+index a9c3fc7..07f3a1a 100755
+--- a/frigate/detectors/plugins/hailo.py
++++ b/frigate/detectors/plugins/hailo.py
+@@ -171,9 +171,9 @@ class HailoAsyncInference:
+             self.infer_model.input().set_format_type(getattr(FormatType, input_type))
+ 
+         if output_type is not None:
+-            for output_name, output_type in output_type.items():
++            for output_name, format_type in output_type.items():
+                 self.infer_model.output(output_name).set_format_type(
+-                    getattr(FormatType, output_type)
++                    getattr(FormatType, format_type)
+                 )
+ 
+         self.output_type = output_type
+diff --git a/frigate/test/http_api/test_http_media.py b/frigate/test/http_api/test_http_media.py
+index 0b989c3..c2fcc86 100644
+--- a/frigate/test/http_api/test_http_media.py
++++ b/frigate/test/http_api/test_http_media.py
+@@ -126,6 +126,13 @@ class TestHttpMedia(BaseTestHttp):
+         expected_durations = [clip[2] for clip in expected_clips]
+         assert vod["durations"] == expected_durations
+ 
++    def test_mjpeg_feed_rejects_invalid_fps_and_height(self):
++        # fps is the divisor of the stream's frame sleep and height its size
++        with AuthTestClient(self.app) as client:
++            for params in ({"fps": 0}, {"fps": -1}, {"height": 0}):
++                response = client.get("/front_door", params=params)
++                assert response.status_code == 422, params
++
+     def test_recordings_summary_across_dst_spring_forward(self):
+         """
+         Test recordings summary across spring DST transition (spring forward).
+diff --git a/frigate/test/test_builtin.py b/frigate/test/test_builtin.py
+index 2de63d8..5cda2cd 100644
+--- a/frigate/test/test_builtin.py
++++ b/frigate/test/test_builtin.py
+@@ -4,7 +4,7 @@ import unittest
+ from multiprocessing import Value
+ from unittest.mock import patch
+ 
+-from frigate.util.builtin import EventsPerSecond, InferenceSpeed
++from frigate.util.builtin import EventsPerSecond, InferenceSpeed, deep_merge
+ 
+ 
+ class TestEventsPerSecond(unittest.TestCase):
+@@ -75,5 +75,16 @@ class TestInferenceSpeed(unittest.TestCase):
+         self.assertAlmostEqual(metric.value, 0.03)
+ 
+ 
++class TestDeepMerge(unittest.TestCase):
++    def test_merge_lists_applies_to_nested_dicts(self) -> None:
++        merged = deep_merge(
++            {"objects": {"track": ["person"]}},
++            {"objects": {"track": ["car"]}},
++            merge_lists=True,
++        )
++
++        self.assertEqual(merged, {"objects": {"track": ["person", "car"]}})
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/frigate/util/builtin.py b/frigate/util/builtin.py
+index 88cb4a2..5eb24ec 100644
+--- a/frigate/util/builtin.py
++++ b/frigate/util/builtin.py
+@@ -110,7 +110,7 @@ def deep_merge(dct1: dict, dct2: dict, override=False, merge_lists=False) -> dic
+         if k in merged:
+             v1 = merged[k]
+             if isinstance(v1, dict) and isinstance(v2, Mapping):
+-                merged[k] = deep_merge(v1, v2, override)
++                merged[k] = deep_merge(v1, v2, override, merge_lists)
+             elif isinstance(v1, list) and isinstance(v2, list):
+                 if merge_lists:
+                     merged[k] = v1 + v2
+-- 
+2.43.0
+
