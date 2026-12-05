@@ -1,0 +1,23 @@
+name: MCP probe
+on:
+  push:
+    paths:
+      - ".github/workflows/mcp-probe.yml"
+      - "tools/mcp-probe/probe.py"
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Query ai-engineer MCP server
+        run: python3 tools/mcp-probe/probe.py https://ai.engineer/mcp tools/mcp-probe/ai-engineer.json
+      - name: Commit result
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add tools/mcp-probe/ai-engineer.json
+          git commit -m "Save ai-engineer MCP server listing" || exit 0
+          git push
