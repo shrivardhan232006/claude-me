@@ -1,0 +1,171 @@
+[
+ {
+  "tool": "list_conferences",
+  "args": {
+   "timing": "upcoming"
+  }
+ },
+ {
+  "resource": "aie://data/catalog"
+ },
+ {
+  "tool": "search",
+  "args": {
+   "query": "how to become an AI engineer",
+   "kind": "talk",
+   "limit": 8
+  }
+ },
+ {
+  "tool": "search",
+  "args": {
+   "query": "career advice for students and new grads",
+   "kind": "talk",
+   "limit": 8
+  }
+ },
+ {
+  "tool": "search",
+  "args": {
+   "query": "hiring AI engineers what we look for",
+   "kind": "talk",
+   "limit": 8
+  }
+ },
+ {
+  "tool": "search",
+  "args": {
+   "query": "evals",
+   "kind": "talk",
+   "limit": 8
+  }
+ },
+ {
+  "tool": "search",
+  "args": {
+   "query": "building agents",
+   "kind": "talk",
+   "limit": 8
+  }
+ },
+ {
+  "tool": "search",
+  "args": {
+   "query": "RAG retrieval",
+   "kind": "talk",
+   "limit": 8
+  }
+ },
+ {
+  "tool": "search",
+  "args": {
+   "query": "fine-tuning small models",
+   "kind": "talk",
+   "limit": 8
+  }
+ },
+ {
+  "tool": "search",
+  "args": {
+   "query": "reinforcement learning",
+   "kind": "talk",
+   "limit": 8
+  }
+ },
+ {
+  "tool": "search",
+  "args": {
+   "query": "Claude Code",
+   "kind": "talk",
+   "limit": 8
+  }
+ },
+ {
+  "tool": "search",
+  "args": {
+   "query": "Model Context Protocol MCP",
+   "kind": "talk",
+   "limit": 8
+  }
+ },
+ {
+  "tool": "search",
+  "args": {
+   "query": "coding agents",
+   "kind": "talk",
+   "limit": 8
+  }
+ },
+ {
+  "tool": "search",
+  "args": {
+   "query": "robotics",
+   "kind": "talk",
+   "limit": 8
+  }
+ },
+ {
+  "tool": "search",
+  "args": {
+   "query": "computer vision",
+   "kind": "talk",
+   "limit": 8
+  }
+ },
+ {
+  "tool": "search",
+  "args": {
+   "query": "AI for hardware and manufacturing",
+   "kind": "talk",
+   "limit": 8
+  }
+ },
+ {
+  "tool": "search",
+  "args": {
+   "query": "open source models",
+   "kind": "talk",
+   "limit": 8
+  }
+ },
+ {
+  "tool": "search",
+  "args": {
+   "query": "inference optimization GPUs",
+   "kind": "talk",
+   "limit": 8
+  }
+ },
+ {
+  "tool": "search",
+  "args": {
+   "query": "LLM in production lessons",
+   "kind": "talk",
+   "limit": 8
+  }
+ },
+ {
+  "tool": "search",
+  "args": {
+   "query": "context engineering",
+   "kind": "talk",
+   "limit": 8
+  }
+ },
+ {
+  "tool": "search",
+  "args": {
+   "query": "side projects portfolio",
+   "kind": "talk",
+   "limit": 8
+  }
+ },
+ {
+  "tool": "search",
+  "args": {
+   "query": "AI in India",
+   "kind": "talk",
+   "limit": 8
+  }
+ }
+]
