@@ -1,0 +1,435 @@
+From b140cd29608741cf6332df625ad6a90583618fdb Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 05:08:52 +0000
+Subject: [PATCH 2/4] Keep event data written mid event and fix live sub label
+ clearing
+
+- Each tracked object update replaced the whole Event.data column, so a
+  description saved while the object was still tracked (an early GenAI
+  request or the API) was erased. Updates now set only the tracker's own
+  keys with json_set.
+- Clearing a sub label on a tracked object stored (None, None), which
+  crashed bounding box drawing and marked the object as verified in
+  review items. A cleared sub label is now None.
+- A review item whose first frame was missing from shared memory was
+  activated but never published as new.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01M7DQX7AMcYoQzGNHaSax8k
+---
+ frigate/events/maintainer.py                |  20 ++-
+ frigate/review/maintainer.py                |  20 +--
+ frigate/test/test_clear_sub_label.py        | 132 ++++++++++++++++++++
+ frigate/test/test_events_maintainer_data.py | 120 ++++++++++++++++++
+ frigate/test/test_review_flow.py            |  18 +++
+ frigate/track/object_processing.py          |   6 +-
+ 6 files changed, 307 insertions(+), 9 deletions(-)
+ create mode 100644 frigate/test/test_clear_sub_label.py
+ create mode 100644 frigate/test/test_events_maintainer_data.py
+
+diff --git a/frigate/events/maintainer.py b/frigate/events/maintainer.py
+index 1e5dff4..acd27b1 100644
+--- a/frigate/events/maintainer.py
++++ b/frigate/events/maintainer.py
+@@ -1,9 +1,12 @@
++import json
+ import logging
+ import threading
+ from multiprocessing import Queue
+ from multiprocessing.synchronize import Event as MpEvent
+ from typing import Any
+ 
++from peewee import Expression, fn
++
+ from frigate.comms.events_updater import EventEndPublisher, EventUpdateSubscriber
+ from frigate.config import FrigateConfig
+ from frigate.config.classification import ObjectClassificationType
+@@ -15,6 +18,21 @@ from frigate.util.builtin import to_relative_box
+ logger = logging.getLogger(__name__)
+ 
+ 
++def merge_event_data(data: dict[str, Any]) -> Expression:
++    """SQL that sets each key of data in the stored Event.data.
++
++    Other writers add keys to a tracked object's data while it is still in
++    progress, such as an early GenAI description or one set from the API.
++    Replacing the whole column on each update would erase those keys.
++    """
++    args: list[Any] = []
++
++    for key, value in data.items():
++        args.extend([f'$."{key}"', fn.json(json.dumps(value))])
++
++    return fn.json_set(fn.COALESCE(Event.data, "{}"), *args)
++
++
+ def should_update_db(prev_event: dict[str, Any], current_event: dict[str, Any]) -> bool:
+     """If current_event has updated fields and (clip or snapshot)."""
+     # If event is ending and was previously saved, always update to set end_time
+@@ -282,7 +300,7 @@ class EventProcessor(threading.Thread):
+                 Event.insert(event)
+                 .on_conflict(
+                     conflict_target=[Event.id],
+-                    update=event,
++                    update={**event, Event.data: merge_event_data(event[Event.data])},
+                 )
+                 .execute()
+             )
+diff --git a/frigate/review/maintainer.py b/frigate/review/maintainer.py
+index b18c413..6a653f7 100644
+--- a/frigate/review/maintainer.py
++++ b/frigate/review/maintainer.py
+@@ -95,6 +95,8 @@ class PendingReviewSegment:
+         """Add a tracked object's label, sub label, and zones to the segment."""
+         if not obj["sub_label"]:
+             self.detections[obj["id"]] = obj["label"]
++            # the sub label may have been cleared since it was added
++            self.sub_labels.pop(obj["id"], None)
+         elif obj["sub_label"][0] in attributes:
+             self.detections[obj["id"]] = obj["sub_label"][0]
+         else:
+@@ -738,6 +740,10 @@ class ReviewSegmentMaintainer(threading.Thread):
+                 )
+                 self._activate_segment(new_segment)
+ 
++                # the segment is active either way, so the start is always
++                # published. without it consumers see updates and an end for
++                # a review item that never started. a missing frame only
++                # means the thumbnail is saved on a later update
+                 try:
+                     yuv_frame = self.frame_manager.get(
+                         frame_name, camera_config.frame_shape_yuv, frame_time
+@@ -745,14 +751,14 @@ class ReviewSegmentMaintainer(threading.Thread):
+ 
+                     if yuv_frame is None:
+                         logger.debug(f"Failed to get frame {frame_name} from SHM")
+-                        return
+-
+-                    new_segment.update_frame(
+-                        camera_config, yuv_frame, activity.get_all_objects()
+-                    )
+-                    self._publish_segment_start(new_segment)
++                    else:
++                        new_segment.update_frame(
++                            camera_config, yuv_frame, activity.get_all_objects()
++                        )
+                 except FileNotFoundError:
+-                    return
++                    pass
++
++                self._publish_segment_start(new_segment)
+ 
+     def run(self) -> None:
+         while not self.stop_event.is_set():
+diff --git a/frigate/test/test_clear_sub_label.py b/frigate/test/test_clear_sub_label.py
+new file mode 100644
+index 0000000..164f9cf
+--- /dev/null
++++ b/frigate/test/test_clear_sub_label.py
+@@ -0,0 +1,132 @@
++"""Clearing the sub label of a tracked object that is still in progress."""
++
++import threading
++import unittest
++from types import SimpleNamespace
++from unittest.mock import MagicMock
++
++import numpy as np
++from peewee import SqliteDatabase
++
++from frigate.camera.state import CameraState
++from frigate.config import FrigateConfig
++from frigate.models import Event, ReviewSegment, Timeline
++from frigate.review.maintainer import PendingReviewSegment
++from frigate.review.types import SeverityEnum
++from frigate.track.object_processing import TrackedObjectProcessor
++from frigate.track.tracked_object import TrackedObject
++
++CAMERA = "front_door"
++OBJECT_ID = "1000.0-abcdef"
++
++
++class TestClearSubLabel(unittest.TestCase):
++    def setUp(self):
++        self.db = SqliteDatabase(":memory:")
++        models = [Event, ReviewSegment, Timeline]
++        self.db.bind(models)
++        self.db.create_tables(models)
++
++        config = FrigateConfig(
++            **{
++                "mqtt": {"enabled": False},
++                "cameras": {
++                    CAMERA: {
++                        "ffmpeg": {
++                            "inputs": [
++                                {
++                                    "path": "rtsp://10.0.0.1:554/video",
++                                    "roles": ["detect"],
++                                }
++                            ]
++                        },
++                        "detect": {"width": 640, "height": 480},
++                    }
++                },
++            }
++        )
++        camera_config = config.cameras[CAMERA]
++        self.obj = TrackedObject(
++            config.model_for_camera(CAMERA),
++            camera_config,
++            config.ui,
++            {},
++            {
++                "id": OBJECT_ID,
++                "label": "person",
++                "frame_time": 1000.0,
++                "start_time": 1000.0,
++                "score": 0.9,
++                "box": (100, 100, 200, 300),
++                "area": 20000,
++                "ratio": 0.5,
++                "region": (0, 0, 320, 320),
++                "centroid": (150, 200),
++                "position_changes": 1,
++                "motionless_count": 0,
++                "attributes": [],
++                "score_history": [0.9],
++            },
++        )
++
++        # only the parts of CameraState that drawing a frame reads
++        self.state = CameraState.__new__(CameraState)
++        self.state.camera_config = camera_config
++        self.state.config = config
++        self.state.model = config.model_for_camera(CAMERA)
++        self.state.tracked_objects = {OBJECT_ID: self.obj}
++        self.state.current_frame_lock = threading.Lock()
++        self.state._current_frame = np.zeros((480 * 3 // 2, 640), np.uint8)
++        self.state.current_frame_time = 1000.0
++        self.state.motion_boxes = []
++        self.state.regions = []
++
++        self.processor = SimpleNamespace(
++            camera_states={CAMERA: self.state}, requestor=MagicMock()
++        )
++
++    def tearDown(self):
++        self.db.close()
++
++    def _set_sub_label(self, sub_label, score) -> None:
++        TrackedObjectProcessor.set_sub_label(
++            self.processor, OBJECT_ID, sub_label, score
++        )
++
++    def test_cleared_sub_label_is_none(self):
++        self._set_sub_label("Bob", 0.95)
++        self.assertEqual(self.obj.obj_data["sub_label"], ("Bob", 0.95))
++
++        self._set_sub_label(None, None)
++        self.assertIsNone(self.obj.obj_data["sub_label"])
++
++    def test_bounding_boxes_draw_after_clear(self):
++        self._set_sub_label("Bob", 0.95)
++        self._set_sub_label(None, None)
++
++        frame = self.state.get_current_frame({"bounding_boxes": True})
++        self.assertEqual(frame.shape, (480, 640, 3))
++
++    def test_review_segment_drops_cleared_sub_label(self):
++        segment = PendingReviewSegment(
++            CAMERA,
++            1000.0,
++            SeverityEnum.alert,
++            {},
++            sub_labels={},
++            zones=[],
++            audio=set(),
++        )
++
++        self._set_sub_label("Bob", 0.95)
++        segment.add_object(self.obj.to_dict(), [])
++        self.assertEqual(segment.detections[OBJECT_ID], "person-verified")
++
++        self._set_sub_label(None, None)
++        segment.add_object(self.obj.to_dict(), [])
++        self.assertEqual(segment.detections[OBJECT_ID], "person")
++        self.assertEqual(segment.get_data(False)["data"]["sub_labels"], [])
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/frigate/test/test_events_maintainer_data.py b/frigate/test/test_events_maintainer_data.py
+new file mode 100644
+index 0000000..b4a31fd
+--- /dev/null
++++ b/frigate/test/test_events_maintainer_data.py
+@@ -0,0 +1,120 @@
++"""Tracked object updates must keep Event.data keys written by others."""
++
++import unittest
++from contextlib import ExitStack
++from typing import Any
++from unittest.mock import MagicMock, patch
++
++from peewee import SqliteDatabase
++
++from frigate.config import FrigateConfig
++from frigate.events.maintainer import EventProcessor
++from frigate.events.types import EventStateEnum
++from frigate.models import Event
++
++CAMERA = "front_door"
++EVENT_ID = "1000.0-abcdef"
++
++
++def _event_data(**overrides: Any) -> dict[str, Any]:
++    return {
++        "id": EVENT_ID,
++        "label": "person",
++        "start_time": 1000.0,
++        "end_time": None,
++        "entered_zones": [],
++        "current_zones": [],
++        "has_clip": True,
++        "has_snapshot": True,
++        "top_score": 0.8,
++        "snapshot": None,
++        "average_estimated_speed": 0,
++        "velocity_angle": 0,
++        "recognized_license_plate": None,
++        "path_data": [],
++        "max_severity": "alert",
++        "stationary": False,
++        "attributes": {},
++        "sub_label": None,
++        **overrides,
++    }
++
++
++class TestEventDataKeptOnUpdate(unittest.TestCase):
++    def setUp(self):
++        self.db = SqliteDatabase(":memory:")
++        self.db.bind([Event])
++
++        # the migrations make these columns nullable, the model does not
++        with ExitStack() as stack:
++            for field in Event._meta.sorted_fields:
++                if not field.primary_key:
++                    stack.enter_context(patch.object(field, "null", True))
++
++            self.db.create_tables([Event])
++
++        config = FrigateConfig(
++            **{
++                "mqtt": {"enabled": False},
++                "cameras": {
++                    CAMERA: {
++                        "ffmpeg": {
++                            "inputs": [
++                                {
++                                    "path": "rtsp://10.0.0.1:554/video",
++                                    "roles": ["detect"],
++                                }
++                            ]
++                        },
++                        "detect": {"width": 1280, "height": 720},
++                    }
++                },
++            }
++        )
++
++        self.processor = EventProcessor.__new__(EventProcessor)
++        self.processor.config = config
++        self.processor.event_end_publisher = MagicMock()
++        self.processor.events_in_process = {
++            EVENT_ID: _event_data(has_clip=False, has_snapshot=False)
++        }
++
++    def tearDown(self):
++        self.db.close()
++
++    def test_description_written_mid_event_survives_end(self):
++        self.processor.handle_object_detection(
++            EventStateEnum.update, CAMERA, _event_data()
++        )
++
++        # an early GenAI request or the API stores the description mid event
++        event = Event.get(Event.id == EVENT_ID)
++        event.data["description"] = "A person walks to the door"
++        event.save()
++
++        self.processor.handle_object_detection(
++            EventStateEnum.end, CAMERA, _event_data(end_time=1010.0, top_score=0.9)
++        )
++
++        data = Event.get(Event.id == EVENT_ID).data
++        self.assertEqual(data["description"], "A person walks to the door")
++        self.assertEqual(data["top_score"], 0.9)
++
++    def test_tracker_values_are_updated(self):
++        self.processor.handle_object_detection(
++            EventStateEnum.update, CAMERA, _event_data()
++        )
++        self.processor.handle_object_detection(
++            EventStateEnum.update,
++            CAMERA,
++            _event_data(top_score=0.95, path_data=[((0.1, 0.2), 1001.0)]),
++        )
++
++        data = Event.get(Event.id == EVENT_ID).data
++        self.assertEqual(data["top_score"], 0.95)
++        self.assertEqual(data["path_data"], [[[0.1, 0.2], 1001.0]])
++        self.assertIsNone(data["box"])
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/frigate/test/test_review_flow.py b/frigate/test/test_review_flow.py
+index 3147751..f05ce15 100644
+--- a/frigate/test/test_review_flow.py
++++ b/frigate/test/test_review_flow.py
+@@ -957,5 +957,23 @@ class TestManualEvents(ReviewFlowTestCase):
+         )
+ 
+ 
++class TestReviewStartWithoutFrame(ReviewFlowTestCase):
++    def test_start_is_published_when_frame_is_missing(self) -> None:
++        frames: list[np.ndarray | None] = [None]
++
++        def get_frame(_name, shape, _t=None):
++            # the first frame is gone from shared memory, later ones are not
++            return frames.pop(0) if frames else np.zeros(shape, np.uint8)
++
++        self.maintainer.frame_manager.get.side_effect = get_frame
++        self.feed(
++            (1, [self.tracked("p1", "person", 1)]),
++            (2, [self.tracked("p1", "person", 2), self.tracked("p2", "person", 2)]),
++        )
++
++        self.assertEqual(self.review_summary()[0], ("new", "alert"))
++        self.assertIn("thumb-front_door-", " ".join(self.thumbnails()))
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/frigate/track/object_processing.py b/frigate/track/object_processing.py
+index c5c7b4d..2df86c4 100644
+--- a/frigate/track/object_processing.py
++++ b/frigate/track/object_processing.py
+@@ -439,7 +439,11 @@ class TrackedObjectProcessor(threading.Thread):
+             return
+ 
+         if tracked_obj:
+-            tracked_obj.obj_data["sub_label"] = (sub_label, score)
++            # a cleared sub label is None, the same as one never set, since
++            # consumers check it for truthiness and then read sub_label[0]
++            tracked_obj.obj_data["sub_label"] = (
++                (sub_label, score) if sub_label is not None else None
++            )
+ 
+         if event:
+             event.sub_label = sub_label
+-- 
+2.43.0
+

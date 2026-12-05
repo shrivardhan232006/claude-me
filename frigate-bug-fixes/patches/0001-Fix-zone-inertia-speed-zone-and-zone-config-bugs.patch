@@ -1,0 +1,302 @@
+From 62d5ce6e8dca1e1973347d18ff90c2fef7eb7f70 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 05:08:51 +0000
+Subject: [PATCH 1/4] Fix zone inertia, speed zone and zone config bugs
+
+- Zone inertia never decayed while an object was outside the zone, so it
+  counted scattered frames instead of consecutive ones. Presence now
+  decays outside the zone until inertia is met.
+- in_speed_zone was shared by all zones in a frame, so one speed zone
+  meeting its threshold let the object into every later speed zone.
+- A speed zone the object was not in reset the speed measured in a speed
+  zone it was in. Speed is now reset only when the object is in no speed
+  zone.
+- A comma separated objects string was kept as one string, which failed
+  config validation with single letters and matched labels by substring.
+- distances: null with loitering_time raised TypeError.
+- List coordinates only checked x values to detect pixel coordinates.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01M7DQX7AMcYoQzGNHaSax8k
+---
+ frigate/config/camera/zone.py             |  13 ++-
+ frigate/test/test_tracked_object_zones.py | 123 ++++++++++++++++++++++
+ frigate/test/test_zone_coordinates.py     |  26 +++++
+ frigate/track/tracked_object.py           |  27 +++--
+ 4 files changed, 177 insertions(+), 12 deletions(-)
+
+diff --git a/frigate/config/camera/zone.py b/frigate/config/camera/zone.py
+index 6a6a160..75ebb76 100644
+--- a/frigate/config/camera/zone.py
++++ b/frigate/config/camera/zone.py
+@@ -82,8 +82,10 @@ class ZoneConfig(BaseModel):
+     @field_validator("objects", mode="before")
+     @classmethod
+     def validate_objects(cls, v):
+-        if isinstance(v, str) and "," not in v:
+-            return [v]
++        # split comma separated strings, otherwise "car,person" stays one
++        # string and label checks fall back to substring matching
++        if isinstance(v, str):
++            return [obj.strip() for obj in v.split(",") if obj.strip()]
+ 
+         return v
+ 
+@@ -108,7 +110,7 @@ class ZoneConfig(BaseModel):
+     @model_validator(mode="after")
+     def check_loitering_time_constraints(self):
+         if self.loitering_time > 0 and (
+-            self.speed_threshold is not None or len(self.distances) > 0
++            self.speed_threshold is not None or self.distances
+         ):
+             logger.warning(
+                 "loitering_time should not be set on a zone if speed_threshold or distances is set."
+@@ -129,7 +131,10 @@ class ZoneConfig(BaseModel):
+         # old native resolution coordinates
+         if isinstance(coordinates, list):
+             try:
+-                explicit = any(float(p.split(",")[0]) > 1.0 for p in coordinates)
++                # check every value, like the string form, not only x
++                explicit = any(
++                    float(value) > 1.0 for p in coordinates for value in p.split(",")
++                )
+                 self._contour = np.array(
+                     [
+                         (
+diff --git a/frigate/test/test_tracked_object_zones.py b/frigate/test/test_tracked_object_zones.py
+index 82fab47..cd4d648 100644
+--- a/frigate/test/test_tracked_object_zones.py
++++ b/frigate/test/test_tracked_object_zones.py
+@@ -37,6 +37,26 @@ def _config() -> FrigateConfig:
+     )
+ 
+ 
++def _speed_config(zones: dict) -> FrigateConfig:
++    return FrigateConfig(
++        **{
++            "mqtt": {"enabled": False},
++            "cameras": {
++                CAMERA: {
++                    "ffmpeg": {
++                        "inputs": [
++                            {"path": "rtsp://10.0.0.1:554/video", "roles": ["detect"]}
++                        ]
++                    },
++                    "detect": {"width": 640, "height": 480, "fps": FPS},
++                    "objects": {"track": ["car"]},
++                    "zones": zones,
++                }
++            },
++        }
++    )
++
++
+ def _obj_data(x: int, frame_time: float) -> dict:
+     return {
+         "id": "1000.0-abcdef",
+@@ -115,6 +135,109 @@ class TestTrackedObjectZones(unittest.TestCase):
+ 
+         self.assertEqual(self.obj.current_zones, ["zone"])
+ 
++    def test_scattered_frames_do_not_meet_inertia(self):
++        # inside on 3 frames, but never on consecutive frames
++        for x in [INSIDE_X] + [OUTSIDE_X] * 5 + [INSIDE_X] + [OUTSIDE_X] * 5:
++            self._step(x)
++
++        self._step(INSIDE_X)
++        self.assertEqual(self.obj.entered_zones, [])
++
++    def test_object_stays_entered_after_leaving(self):
++        for _ in range(INERTIA):
++            self._step(INSIDE_X)
++
++        for _ in range(INERTIA * 2):
++            self._step(OUTSIDE_X)
++
++        self.assertEqual(self.obj.current_zones, [])
++
++        # inertia was met once, so the object is back in the zone at once
++        self._step(INSIDE_X)
++        self.assertEqual(self.obj.current_zones, ["zone"])
++
++
++RIGHT_HALF = "0.5,0,1,0,1,1,0.5,1"
++LEFT_HALF = "0,0,0.5,0,0.5,1,0,1"
++
++
++class TestTrackedObjectSpeedZones(unittest.TestCase):
++    def _track(self, zones: dict, velocity: tuple, frames: int = 5) -> TrackedObject:
++        config = _speed_config(zones)
++        obj = TrackedObject(
++            config.model_for_camera(CAMERA),
++            config.cameras[CAMERA],
++            config.ui,
++            {},
++            {
++                **_obj_data(OUTSIDE_X, 1000.0),
++                "estimate_velocity": (velocity, velocity),
++                "score_history": [0.9],
++            },
++        )
++
++        for frame in range(1, frames + 1):
++            frame_time = 1000.0 + frame / FPS
++            data = _obj_data(INSIDE_X + frame * velocity[0], frame_time)
++            data["estimate_velocity"] = (velocity, velocity)
++            obj.update(frame_time, data, False)
++
++        return obj
++
++    def test_speed_threshold_is_per_zone(self):
++        zones = {
++            # no threshold, so any measured speed meets it
++            "road": {
++                "coordinates": RIGHT_HALF,
++                "distances": "10,10,10,10",
++                "inertia": 1,
++            },
++            "speeding": {
++                "coordinates": RIGHT_HALF,
++                "distances": "10,10,10,10",
++                "speed_threshold": 1000,
++                "inertia": 1,
++            },
++        }
++        obj = self._track(zones, (1, 0))
++
++        self.assertIn("road", obj.current_zones)
++        self.assertNotIn("speeding", obj.current_zones)
++
++    def test_speed_kept_while_in_another_speed_zone(self):
++        zones = {
++            "lane_1": {
++                "coordinates": RIGHT_HALF,
++                "distances": "10,10,10,10",
++                "inertia": 1,
++            },
++            # checked after lane_1, the object is never in it
++            "lane_2": {
++                "coordinates": LEFT_HALF,
++                "distances": "10,10,10,10",
++                "inertia": 1,
++            },
++        }
++        obj = self._track(zones, (5, 0))
++
++        self.assertEqual(obj.current_zones, ["lane_1"])
++        self.assertGreater(obj.current_estimated_speed, 0)
++
++    def test_speed_reset_outside_speed_zones(self):
++        zones = {
++            "lane_1": {
++                "coordinates": RIGHT_HALF,
++                "distances": "10,10,10,10",
++                "inertia": 1,
++            },
++        }
++        obj = self._track(zones, (5, 0))
++        self.assertGreater(obj.current_estimated_speed, 0)
++
++        frame_time = 1000.0 + 10 / FPS
++        obj.update(frame_time, _obj_data(OUTSIDE_X, frame_time), False)
++        self.assertEqual(obj.current_estimated_speed, 0)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/frigate/test/test_zone_coordinates.py b/frigate/test/test_zone_coordinates.py
+index 5fa99c9..ffd25ab 100644
+--- a/frigate/test/test_zone_coordinates.py
++++ b/frigate/test/test_zone_coordinates.py
+@@ -49,3 +49,29 @@ class TestZoneCoordinates(unittest.TestCase):
+ 
+                 np.testing.assert_array_equal(zone.contour, expected)
+                 self.assertEqual(zone.coordinates, "0.0,0.0,1.0,0.0,1.0,0.4,0.0,0.4")
++
++    def test_pixel_coordinates_with_small_x_values(self):
++        # every x is 0 or 1 pixel, so only the y values show these are pixels
++        points = ["0,0", "1,0", "1,40", "0,40"]
++        expected = np.array([[0, 0], [1, 0], [1, 40], [0, 40]])
++
++        for coordinates in (",".join(points), points):
++            with self.subTest(coordinates=coordinates):
++                zone = ZoneConfig(coordinates=coordinates)
++                zone.generate_contour((100, 200))
++
++                np.testing.assert_array_equal(zone.contour, expected)
++
++
++class TestZoneOptions(unittest.TestCase):
++    def test_comma_separated_objects_are_split(self):
++        zone = ZoneConfig(coordinates="0,0,1,0,1,1", objects="car, person")
++        self.assertEqual(zone.objects, ["car", "person"])
++
++    def test_single_object_string(self):
++        zone = ZoneConfig(coordinates="0,0,1,0,1,1", objects="car")
++        self.assertEqual(zone.objects, ["car"])
++
++    def test_null_distances_with_loitering_time(self):
++        zone = ZoneConfig(coordinates="0,0,1,0,1,1", distances=None, loitering_time=5)
++        self.assertIsNone(zone.distances)
+diff --git a/frigate/track/tracked_object.py b/frigate/track/tracked_object.py
+index ca4f399..f0eb36e 100644
+--- a/frigate/track/tracked_object.py
++++ b/frigate/track/tracked_object.py
+@@ -160,7 +160,6 @@ class TrackedObject:
+         bottom_center = (obj_data["centroid"][0], obj_data["box"][3])
+         detected = obj_data["frame_time"] == current_frame_time
+         in_loitering_zone = False
+-        in_speed_zone = False
+ 
+         # check each zone
+         for name, zone in self.camera_config.zones.items():
+@@ -174,6 +173,10 @@ class TrackedObject:
+             contour = zone.contour
+             zone_score = self.zone_presence.get(name, 0) + 1
+ 
++            # speed is checked against this zone's own threshold, so a speed
++            # zone checked earlier in this frame must not let the object in
++            in_speed_zone = False
++
+             # check if the object is in the zone
+             if cv2.pointPolygonTest(contour, bottom_center, False) >= 0:
+                 # if the object passed the filters once, dont apply again
+@@ -235,6 +238,9 @@ class TrackedObject:
+ 
+                     # Check zone entry conditions - for speed zones, require both inertia and speed
+                     if zone_score >= zone.inertia:
++                        # inertia is met, store it so presence no longer decays
++                        self.zone_presence[name] = zone.inertia
++
+                         if zone.distances and not in_speed_zone:
+                             continue  # Skip zone entry for speed zones until speed threshold met
+ 
+@@ -269,13 +275,18 @@ class TrackedObject:
+                     else:
+                         self.zone_presence[name] = zone_score
+             else:
+-                # once an object has a zone inertia of 3+ it is not checked anymore
+-                if 0 < zone_score < zone.inertia:
+-                    self.zone_presence[name] = zone_score - 1
+-
+-            # Reset speed if not in speed zone
+-            if zone.distances and name not in current_zones:
+-                self.current_estimated_speed = 0
++                # inertia counts consecutive frames, so presence decays while
++                # the object is outside the zone. once inertia is met it is
++                # not checked anymore
++                presence = self.zone_presence.get(name, 0)
++                if 0 < presence < zone.inertia:
++                    self.zone_presence[name] = presence - 1
++
++        # Reset speed if the object is not in any speed zone. Checking per zone
++        # would let a speed zone the object is not in zero the speed measured
++        # in a speed zone it is in
++        if not any(self.camera_config.zones[name].distances for name in current_zones):
++            self.current_estimated_speed = 0
+ 
+         # update loitering status
+         self.pending_loitering = in_loitering_zone
+-- 
+2.43.0
+
