@@ -1,5 +1,5 @@
 """List what an MCP server (streamable HTTP) exposes: tools, resources, prompts."""
-import json, sys, urllib.request
+import json, sys, urllib.request, urllib.error
 
 URL = sys.argv[1]
 OUT = sys.argv[2]
@@ -16,7 +16,8 @@ def call(method, params=None, notify=False):
         msg["id"] = next_id
     headers = {"Content-Type": "application/json",
                "Accept": "application/json, text/event-stream",
-               "MCP-Protocol-Version": "2025-06-18"}
+               "MCP-Protocol-Version": "2025-06-18",
+               "User-Agent": "Mozilla/5.0 (compatible; mcp-probe/1.0)"}
     if session:
         headers["Mcp-Session-Id"] = session
     req = urllib.request.Request(URL, data=json.dumps(msg).encode(), headers=headers, method="POST")
@@ -36,8 +37,12 @@ def call(method, params=None, notify=False):
     return json.loads(body)
 
 result = {}
-result["initialize"] = call("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+try:
+  result["initialize"] = call("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                            "clientInfo": {"name": "mcp-probe", "version": "1.0"}})
+except urllib.error.HTTPError as e:
+  result["initialize"] = {"http_error": e.code, "headers": dict(e.headers), "body": e.read().decode(errors="replace")[:3000]}
+  json.dump(result, open(OUT, "w"), indent=2); print(json.dumps(result, indent=2)); sys.exit(0)
 call("notifications/initialized", notify=True)
 for m in ("tools/list", "resources/list", "resources/templates/list", "prompts/list"):
     try:
